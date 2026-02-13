@@ -1,17 +1,15 @@
 from __future__ import annotations
 
-import contextlib
 import gc
 import io
 import sys
-import os
 
 import streamlit as st
 import torch
-from diffusers import FluxPipeline
+from diffusers import ZImagePipeline
 
 # Model Configuration
-DEFAULT_MODEL_ID = "black-forest-labs/FLUX.1-schnell"
+DEFAULT_MODEL_ID = "Tongyi-MAI/Z-Image-Turbo"
 SIZE_OPTIONS = [512, 768, 1024, 1280]
 
 def auto_device() -> str:
@@ -22,32 +20,24 @@ def auto_device() -> str:
         return "mps"
     return "cpu"
 
-@st.cache_resource(show_spinner="Loading Flux.1 model (this may take a while)...")
-def load_pipeline(model_id: str, device: str) -> FluxPipeline:
+@st.cache_resource(show_spinner="Loading Z-Image model (this may take a while)...")
+def load_pipeline(model_id: str, device: str) -> ZImagePipeline:
     """
-    Load the Flux pipeline.
-    For GTX 3050 (low VRAM), we use enable_model_cpu_offload().
+    Load the Z-Image pipeline.
+    For consumer GPUs (low VRAM), we use enable_model_cpu_offload().
     """
-    # Flux is best in bfloat16 (supported on Ampere+ CUDA and MPS)
+    # Z-Image works best in bfloat16 on CUDA/MPS.
     dtype = torch.bfloat16
-    
-    # Validation for dtype support
-    if device == "cuda":
-        # Check if bfloat16 is supported (Ampere or newer)
-        # GTX 3050 is Ampere, so it supports bf16.
-        pass
-    elif device == "mps":
-        pass # MPS supports bf16
-    elif device == "cpu":
-        dtype = torch.float32 # CPU usually fails with bf16 on some ops
+    if device == "cpu":
+        # CPU usually has poor/spotty bf16 support for some ops.
+        dtype = torch.float32
 
-    pipe = FluxPipeline.from_pretrained(
+    pipe = ZImagePipeline.from_pretrained(
         model_id,
         torch_dtype=dtype,
     )
-    
-    # Memory Optimization for Consumer GPUs (like GTX 3050)
-    # enable_model_cpu_offload delegates weight management between CPU RAM and VRAM
+
+    # Memory optimization for consumer GPUs.
     try:
         pipe.enable_model_cpu_offload(device=device)
     except Exception as e:
@@ -55,19 +45,20 @@ def load_pipeline(model_id: str, device: str) -> FluxPipeline:
         pipe.to(device)
 
     # Optional: Enable VAE slicing/tiling to save more VRAM during decoding
-    pipe.vae.enable_slicing()
-    pipe.vae.enable_tiling()
+    if hasattr(pipe, "vae") and pipe.vae is not None:
+        pipe.vae.enable_slicing()
+        pipe.vae.enable_tiling()
     
     return pipe
 
 st.set_page_config(
-    page_title="Flux.1 Image Generator",
+    page_title="Z-Image Turbo Generator",
     page_icon="🎨",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-st.title("🎨 Flux.1 Image Generator")
+st.title("🎨 Z-Image Turbo Generator")
 st.markdown(f"**State-of-the-Art generation** using `{DEFAULT_MODEL_ID}`.")
 
 device_auto = auto_device()
@@ -107,19 +98,15 @@ with st.sidebar:
 
     st.markdown("---")
 
-    # Flux Schnell requires fewer steps (1-4 is often enough, but 4-8 is safer for quality)
+    # Z-Image-Turbo is optimized for low-step inference.
     num_steps = st.slider(
         "Inference Steps",
         min_value=1,
-        max_value=20,
-        value=4, 
+        max_value=16,
+        value=8,
         step=1,
-        help="Flux-Schnell is distilled. 4 steps is usually perfect.",
+        help="Z-Image-Turbo is usually best around 8 steps.",
     )
-    
-    # Guidance Scale is usually ignored or fixed in Schnell, but sometimes useful.
-    # We will hide it or disable it for simplicity unless requested.
-    # Flux Schnell doesn't use guidance scale in the traditional sense (guidance_scale=0).
     
     st.subheader("Image Size")
     col_w, col_h = st.columns(2)
@@ -141,7 +128,7 @@ with col_prompt:
         value="A futuristic city with flying cars, neon lights, cyberpunk style, hyper-realistic, 8k resolution, cinematic lighting",
         height=200,
     )
-    st.markdown("*Note: Flux follows prompts very accurately. Be descriptive!*")
+    st.markdown("*Note: Z-Image follows prompts very accurately. Be descriptive!*")
 
 if generate_button and prompt.strip():
     with st.spinner("Initializing & Generating... (First run downloads weights)"):
@@ -150,15 +137,15 @@ if generate_button and prompt.strip():
             
             generator = torch.Generator(device="cpu").manual_seed(int(seed))
             
-            # Flux Schnell execution
+            # Z-Image-Turbo execution
             result = pipe(
                 prompt=prompt,
-                guidance_scale=0.0, # Schnell doesn't use CFG
+                guidance_scale=0.0,  # Recommended for Turbo
                 num_inference_steps=num_steps,
                 width=width,
                 height=height,
                 generator=generator,
-                max_sequence_length=256, # Optimization for speed/memory
+                max_sequence_length=512,
             )
             
             image = result.images[0]
@@ -173,7 +160,7 @@ if generate_button and prompt.strip():
                 st.download_button(
                     label="💾 Download PNG",
                     data=buf.getvalue(),
-                    file_name="flux_generated.png",
+                    file_name="z_image_generated.png",
                     mime="image/png",
                 )
                 
@@ -181,4 +168,3 @@ if generate_button and prompt.strip():
             st.error(f"Generation Failed: {e}")
             if "out of memory" in str(e).lower():
                 st.warning("⚠️ Out of Memory (OOM). Try closing other apps, reducing image size, or ensuring `enable_model_cpu_offload` is working.")
-
